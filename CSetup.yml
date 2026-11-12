@@ -5,10 +5,10 @@ default_configuration:
 suggested_dep_sources:
     googletest:
         git:
-            repository: "https://github.com/rnichollx/googletest.git"
+            repository: "https://github.com/rpnx/googletest.git"
 #    metalib:
 #        git:
 #            repository: "https://gitlab.com/rpnx/metalib.git"
     benchmark:
         git:
-            repository: "https://github.com/rnichollx/google-benchmark.git"
+            repository: "https://github.com/rpnx/google-benchmark.git"
