@@ -18,7 +18,12 @@
 #include "rpnx/sharded_unordered_map.hpp"
 #include "tracking_allocator.hpp"
 #include <algorithm>
+#include <atomic>
+#include <barrier>
+#include <cstdint>
 #include <numeric>
+#include <stdexcept>
+#include <thread>
 #include <type_traits>
 
 namespace
@@ -67,6 +72,78 @@ TEST(conc_sharded_unordered_map, reuses_the_stored_stateful_hash)
     map.put(1, "one");
 
     EXPECT_EQ(map.get(1), "one");
+}
+
+TEST(conc_sharded_unordered_map, competing_misses_initialize_each_key_once)
+{
+    constexpr std::size_t thread_count = 8;
+    constexpr std::size_t key_count = 64;
+    rpnx::conc_sharded_unordered_map< std::size_t, std::size_t > map(1);
+    std::atomic< std::size_t > initializations = 0;
+    std::barrier start(thread_count);
+    std::vector< std::thread > threads;
+    for (std::size_t index = 0; index < thread_count; ++index)
+    {
+        threads.emplace_back(
+            [&, index]()
+            {
+                for (std::size_t key = 0; key < key_count; ++key)
+                {
+                    start.arrive_and_wait();
+                    if (index % 2 == 0)
+                    {
+                        auto& value = map.get_or_init_iter(key,
+                                                           [&](std::size_t stored_key, std::size_t& result)
+                                                           {
+                                                               ++initializations;
+                                                               result = stored_key + 1;
+                                                           });
+                        EXPECT_EQ(value, key + 1);
+                    }
+                    else
+                    {
+                        auto& value = map.get_or_create(key,
+                                                        [&]()
+                                                        {
+                                                            ++initializations;
+                                                            return key + 1;
+                                                        });
+                        EXPECT_EQ(value, key + 1);
+                    }
+                }
+            });
+    }
+    for (auto& thread : threads)
+    {
+        thread.join();
+    }
+    EXPECT_EQ(initializations.load(), key_count);
+    EXPECT_EQ(map.size_exclusive(), key_count);
+}
+
+TEST(conc_sharded_unordered_map, failed_initialization_leaves_the_key_available_for_retry)
+{
+    rpnx::conc_sharded_unordered_map< std::uint64_t, std::uint64_t > map(1);
+    EXPECT_THROW(map.get_or_init(1,
+                                 [](std::uint64_t& value)
+                                 {
+                                     value = 17;
+                                     throw std::runtime_error("initialization failed");
+                                 }),
+                 std::runtime_error);
+    EXPECT_EQ(map.size_exclusive(), 0U);
+    auto& recovered = map.get_or_init(1,
+                                      [](std::uint64_t& value)
+                                      {
+                                          value = 42;
+                                      });
+    EXPECT_EQ(recovered, 42U);
+    auto& cached = map.get_or_init(1,
+                                   [](std::uint64_t&)
+                                   {
+                                       ADD_FAILURE() << "The cached key was initialized twice";
+                                   });
+    EXPECT_EQ(&cached, &recovered);
 }
 
 TEST(conc_sharded_unordered_map, concurrent_access)

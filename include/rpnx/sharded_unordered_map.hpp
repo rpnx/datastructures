@@ -4,8 +4,10 @@
 #define RPNXDATASTRUCTURES_SHARDED_MAP_HPP
 
 #include <iterator>
+#include <memory>
 #include <mutex>
 #include <new>
+#include <shared_mutex>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
@@ -15,7 +17,7 @@
 namespace rpnx
 {
     /**
-     * A sharded unordered map that serializes operations per shard.
+     * A sharded unordered map with concurrent readers and one writer per shard.
      *
      * @tparam Key The key type used to index values.
      * @tparam Value The mapped value type.
@@ -23,9 +25,10 @@ namespace rpnx
      * @tparam KeyEqual The key equality predicate used inside each shard.
      * @tparam Alloc The allocator used by the shard maps and rebound for shard storage.
      *
-     * Operations that access the container structure lock the affected shard. Methods that return a reference release
-     * that lock before returning; the caller is responsible for ensuring the referenced element is not erased, replaced,
-     * or otherwise concurrently modified while the reference is being used.
+     * Lookups share the affected shard's lock. Hash and equality operations may run concurrently.
+     * A lookup that creates an entry on a miss rechecks the key under the exclusive lock before calling the
+     * initializer. Methods that return a reference release the lock before returning. The caller must prevent
+     * erasure, replacement and unsynchronized modification of the referenced element while the reference is in use.
      *
      * References to existing elements are not invalidated by inserting other elements into the map, including insertions
      * that rehash the underlying std::unordered_map. They are invalidated by erasing the referenced element and by
@@ -36,12 +39,15 @@ namespace rpnx
     {
         struct alignas(std::hardware_destructive_interference_size) shard
         {
-            mutable std::mutex m_mutex;
+            mutable std::shared_mutex m_mutex;
             std::unordered_map< Key, Value, Hash, KeyEqual, Alloc > m_map;
 
-            std::mutex& get_mutex() const
+            /** A hit has the same lifetime as the reference returned to the caller. */
+            Value* find_shared(Key const& key)
             {
-                return m_mutex;
+                std::shared_lock lock(m_mutex);
+                auto entry = m_map.find(key);
+                return entry == m_map.end() ? nullptr : std::addressof(entry->second);
             }
 
             shard(Hash const& hash, KeyEqual const& key_equal, Alloc const& alloc) : m_map(0, hash, key_equal, alloc)
@@ -218,7 +224,7 @@ namespace rpnx
             std::size_t total_size = 0;
             for (const auto& shard : m_shards)
             {
-                std::lock_guard< std::mutex > lock(shard.get_mutex());
+                std::shared_lock lock(shard.m_mutex);
                 total_size += shard.m_map.size();
             }
             return total_size;
@@ -309,7 +315,7 @@ namespace rpnx
         {
             std::size_t shard_index = m_hash(key) & (m_shards.size() - 1);
             shard& target_shard = m_shards[shard_index];
-            std::lock_guard< std::mutex > lock(target_shard.get_mutex());
+            std::lock_guard lock(target_shard.m_mutex);
             target_shard.m_map[key] = std::move(value);
         }
 
@@ -328,7 +334,7 @@ namespace rpnx
         {
             std::size_t shard_index = m_hash(key) & (m_shards.size() - 1);
             shard& target_shard = m_shards[shard_index];
-            std::lock_guard< std::mutex > lock(target_shard.get_mutex());
+            std::lock_guard lock(target_shard.m_mutex);
             target_shard.m_map[key] = func();
         }
 
@@ -346,7 +352,7 @@ namespace rpnx
         {
             std::size_t shard_index = m_hash(key) & (m_shards.size() - 1);
             shard& target_shard = m_shards[shard_index];
-            std::lock_guard< std::mutex > lock(target_shard.get_mutex());
+            std::lock_guard lock(target_shard.m_mutex);
             if (target_shard.m_map.find(key) != target_shard.m_map.end())
             {
                 return false;
@@ -372,16 +378,18 @@ namespace rpnx
         {
             std::size_t shard_index = m_hash(key) & (m_shards.size() - 1);
             shard& target_shard = m_shards[shard_index];
-            std::lock_guard< std::mutex > lock(target_shard.get_mutex());
+            if (Value* existing = target_shard.find_shared(key))
+            {
+                return *existing;
+            }
+
+            // A competing writer may have published the value before this lock was acquired.
+            std::lock_guard lock(target_shard.m_mutex);
             if (auto it = target_shard.m_map.find(key); it != target_shard.m_map.end())
             {
                 return it->second;
             }
-            else
-            {
-                auto [it2, inserted] = target_shard.m_map.emplace(key, func());
-                return it2->second;
-            }
+            return target_shard.m_map.emplace(key, func()).first->second;
         }
 
         /**
@@ -400,27 +408,11 @@ namespace rpnx
         template < typename Func >
         Value& get_or_init(Key const& key, Func func)
         {
-            std::size_t shard_index = m_hash(key) & (m_shards.size() - 1);
-            shard& target_shard = m_shards[shard_index];
-            std::lock_guard< std::mutex > lock(target_shard.get_mutex());
-            if (auto it = target_shard.m_map.find(key); it != target_shard.m_map.end())
-            {
-                return it->second;
-            }
-            else
-            {
-                try
-                {
-                    auto& val = target_shard.m_map[key];
-                    func(val);
-                    return val;
-                }
-                catch (...)
-                {
-                    target_shard.m_map.erase(key);
-                    throw;
-                }
-            }
+            return get_or_init_iter(key,
+                                    [&func](Key const&, Value& value)
+                                    {
+                                        func(value);
+                                    });
         }
 
         /**
@@ -441,25 +433,26 @@ namespace rpnx
         {
             std::size_t shard_index = m_hash(key) & (m_shards.size() - 1);
             shard& target_shard = m_shards[shard_index];
-            std::lock_guard< std::mutex > lock(target_shard.get_mutex());
-            if (auto it = target_shard.m_map.find(key); it != target_shard.m_map.end())
+            if (Value* existing = target_shard.find_shared(key))
             {
-                return it->second;
+                return *existing;
             }
-            else
+
+            std::lock_guard lock(target_shard.m_mutex);
+            auto [entry, inserted] = target_shard.m_map.try_emplace(key);
+            if (inserted)
             {
                 try
                 {
-                    auto val = target_shard.m_map.emplace(std::piecewise_construct, std::forward_as_tuple(key), std::forward_as_tuple());
-                    func(val.first->first, val.first->second);
-                    return val.first->second;
+                    func(entry->first, entry->second);
                 }
                 catch (...)
                 {
-                    target_shard.m_map.erase(key);
+                    target_shard.m_map.erase(entry);
                     throw;
                 }
             }
+            return entry->second;
         }
 
         /**
@@ -474,7 +467,7 @@ namespace rpnx
         {
             std::size_t shard_index = m_hash(key) & (m_shards.size() - 1);
             shard& target_shard = m_shards[shard_index];
-            std::lock_guard< std::mutex > lock(target_shard.get_mutex());
+            std::lock_guard lock(target_shard.m_mutex);
             auto [it, inserted] = target_shard.m_map.emplace(key, std::move(value));
             return inserted;
         }
@@ -492,7 +485,7 @@ namespace rpnx
         {
             std::size_t shard_index = m_hash(key) & (m_shards.size() - 1);
             shard& target_shard = m_shards[shard_index];
-            std::lock_guard< std::mutex > lock(target_shard.get_mutex());
+            std::shared_lock lock(target_shard.m_mutex);
             return target_shard.m_map.at(key);
         }
 
@@ -508,7 +501,7 @@ namespace rpnx
         {
             std::size_t shard_index = m_hash(key) & (m_shards.size() - 1);
             shard& target_shard = m_shards[shard_index];
-            std::lock_guard< std::mutex > lock(target_shard.get_mutex());
+            std::lock_guard lock(target_shard.m_mutex);
             target_shard.m_map.erase(key);
         }
     };
